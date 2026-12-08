@@ -491,6 +491,7 @@ nlohmann::json IOManager::settingsToJSON()
 	std::string jsonGensiteOName = JsonObjectInEnum::getString(JsonObjectInID::JSONGenSite);
 	std::string jsonGeoreferenceOName = JsonObjectInEnum::getString(JsonObjectInID::JSONGeoreference);
 	std::string jsonMergeSemanticsOName = JsonObjectInEnum::getString(JsonObjectInID::JSONMergeSemantics);
+	std::string jsonVersionOName = JsonObjectInEnum::getString(JsonObjectInID::JSONVersion);
 
 	jsonJSON[jsonBAGrefNAme] = settingsCollection.makeBAG02();
 	jsonJSON[jsonFootprintElevOName] = settingsCollection.footprintElevation();
@@ -507,6 +508,7 @@ nlohmann::json IOManager::settingsToJSON()
 	jsonJSON[jsonGensiteOName] = settingsCollection.makeSite();
 	jsonJSON[jsonGeoreferenceOName] = settingsCollection.geoReference();
 	jsonJSON[jsonMergeSemanticsOName] = settingsCollection.mergeSemantics();
+	jsonJSON[jsonVersionOName] = settingsCollection.cityJSONVersion();
 	settingsJSON[jsonOName] = jsonJSON;
 
 	return settingsJSON;
@@ -563,7 +565,7 @@ void IOManager::setMetaData(std::shared_ptr<CJT::CityCollection> collection)
 	);
 
 	collection->setTransformation(transformation); // set transformation early to avoid geo compression
-	collection->setVersion(CJObjectEnum::getString(CJObjectID::v11));
+	collection->setVersion(settingsCollection.cityJSONVersion());
 	collection->setMetaData(metaData);
 	collection->setPrecision(scale);
 	return;

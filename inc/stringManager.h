@@ -250,6 +250,7 @@ enum class JsonObjectInID {
 	JSONGeoreference,
 	JSONMergeSemantics,
 	JSONBAG02,
+	JSONVersion,
 
 	outputFormat,
 	outputFormatJSON,

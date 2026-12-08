@@ -1,0 +1,165 @@
+name: Linux build
+
+# Builds the extractor the way the upstream 0.4.2 AppImages were built: Ubuntu
+# 22.04 with its Open CASCADE 7.5 and Boost 1.74, and IfcOpenShell 0.7.0 from
+# source.
+
+on:
+  push:
+    branches: [release-0.4.2-cityjson]
+    tags: ["v*-cityjson.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  IFCOPENSHELL_SHA: ed8cbff3d253691ac81450eaf16cad46bf6149e5
+  IFC_SCHEMAS: 2x3;4;4x3;4x3_add2
+  SAMPLE_IFC: https://raw.githubusercontent.com/buildingSMART/Certification-datasets/main/IFC%204.0.2.1%20(IFC%204%20ADD2%20TC1)/Simple-Scene/Building-Architecture.ifc
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Amixx/CJT
+          ref: d7659c52c32ea4c778b08c29ec85a79809b818c8
+          path: cjt
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build patchelf libboost-all-dev nlohmann-json3-dev \
+            libocct-foundation-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev \
+            libocct-ocaf-dev libocct-data-exchange-dev libocct-visualization-dev
+          dpkg -l | grep -E 'libocct-foundation-dev|libboost-dev |nlohmann-json3-dev' | awk '{print $2, $3}'
+
+      - name: Restore IfcOpenShell
+        id: ifcopenshell
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/ifcopenshell
+          key: ifcopenshell-${{ env.IFCOPENSHELL_SHA }}-${{ env.IFC_SCHEMAS }}-ubuntu-22.04
+
+      - uses: actions/checkout@v4
+        if: steps.ifcopenshell.outputs.cache-hit != 'true'
+        with:
+          repository: IfcOpenShell/IfcOpenShell
+          ref: ${{ env.IFCOPENSHELL_SHA }}
+          path: ifcopenshell-src
+
+      - name: Build IfcOpenShell
+        if: steps.ifcopenshell.outputs.cache-hit != 'true'
+        run: |
+          cmake -S ifcopenshell-src/cmake -B ifcopenshell-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$HOME/ifcopenshell" \
+            -DSCHEMA_VERSIONS="$IFC_SCHEMAS" \
+            -DOCC_INCLUDE_DIR=/usr/include/opencascade \
+            -DOCC_LIBRARY_DIR=/usr/lib/x86_64-linux-gnu \
+            -DMINIMAL_BUILD=ON -DBUILD_CONVERT=OFF -DBUILD_EXAMPLES=OFF
+          cmake --build ifcopenshell-build
+          cmake --install ifcopenshell-build
+
+      - name: Save IfcOpenShell
+        if: steps.ifcopenshell.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/ifcopenshell
+          key: ${{ steps.ifcopenshell.outputs.cache-primary-key }}
+
+      - name: Build CJT
+        run: |
+          cmake -S cjt -B cjt/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DOCC_INCLUDE_DIR=/usr/include/opencascade \
+            -DOCC_LIBRARY_DIR=/usr/lib/x86_64-linux-gnu
+          cmake --build cjt/build
+
+      # The schema libraries call into the schema-agnostic libIfcGeom.a, which the
+      # extractor's CMake links before them; a linker group resolves the cycle.
+      # The group comes after the Open CASCADE libraries, so --no-as-needed keeps
+      # those that only the group uses.
+      - name: Build the extractor for each IFC schema
+        run: |
+          ifc_group="-Wl,--start-group $(echo $HOME/ifcopenshell/lib/libIfc*.a) -Wl,--end-group"
+          for build in ifc2x3:IFC2x3 ifc4:IFC4 ifc4x3:IFC4x3 ifc4x3add2:IFC4x3add2; do
+            name=${build%%:*}
+            sed -i "1s/USE_[A-Za-z0-9]*/USE_${build##*:}/" inc/helper.h
+            cmake -S . -B build-$name -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DIFC_INCLUDE_DIR="$HOME/ifcopenshell/include" \
+              -DIFC_LIBRARY_DIR="$HOME/ifcopenshell/lib" \
+              -DOCC_INCLUDE_DIR=/usr/include/opencascade \
+              -DOCC_LIBRARY_DIR=/usr/lib/x86_64-linux-gnu \
+              -DCJT_DIR="$PWD/cjt/cmake" \
+              -DCMAKE_CXX_STANDARD_LIBRARIES="$ifc_group" \
+              -DCMAKE_EXE_LINKER_FLAGS="-Wl,--no-as-needed"
+            cmake --build build-$name
+            install -D build-$name/Ifc_Envelope_Extractor dist/$name/Ifc_Envelope_Extractor
+          done
+          git checkout inc/helper.h
+
+      - name: Bundle the shared libraries
+        run: |
+          mkdir -p dist/lib
+          system='/(libc|libm|libdl|librt|libpthread|libgcc_s|libstdc\+\+|ld-linux-x86-64)\.so'
+          for binary in dist/*/Ifc_Envelope_Extractor; do
+            ldd "$binary" | awk '$3 ~ /^\// { print $3 }' | grep -Ev "$system" | xargs -r cp -Ln -t dist/lib
+            patchelf --set-rpath '$ORIGIN/../lib' "$binary"
+            printf '#!/bin/sh\nexec "$(dirname "$0")/Ifc_Envelope_Extractor" "$@"\n' > "$(dirname "$binary")/AppRun"
+            chmod +x "$(dirname "$binary")/AppRun"
+          done
+          for library in dist/lib/*.so*; do patchelf --set-rpath '$ORIGIN' "$library"; done
+          du -sh dist dist/lib
+
+      - name: Install cjval
+        run: cargo install cjval --version 0.10.0 --locked --features build-binary
+
+      - name: Smoke test in a clean Debian image
+        run: |
+          mkdir -p smoke
+          curl -fsSL -o smoke/sample.ifc "$SAMPLE_IFC"
+          docker run --rm -v "$PWD/dist:/opt/ifcee:ro" debian:trixie-slim sh -c \
+            '! ldd /opt/ifcee/*/Ifc_Envelope_Extractor | grep "not found"'
+          for version in 1.1 2.0; do
+            printf '{"Filepaths":{"Input":["/smoke/sample.ifc"],"Output":"/smoke/%s.city.json"},"LoD output":[1.2,2.2],"JSON":{"Generate interior":1,"CityJSON version":"%s"},"Generate report":0}\n' \
+              "$version" "$version" > smoke/$version.json
+            docker run --rm -v "$PWD/dist:/opt/ifcee:ro" -v "$PWD/smoke:/smoke" debian:trixie-slim \
+              /opt/ifcee/ifc4/AppRun /smoke/$version.json
+            test "$(jq -r .version smoke/$version.city.json)" = "$version"
+            # The extractor copies IfcProjectedCRS.Name ("EPSG:32760") into referenceSystem,
+            # which CityJSON requires as an OGC URL; rewrite it as downstream tools do.
+            jq '.metadata.referenceSystem |= sub("^EPSG:"; "https://www.opengis.net/def/crs/EPSG/0/")' \
+              smoke/$version.city.json > smoke/$version.checked.city.json
+            cjval --report smoke/$version.checked.city.json > smoke/$version.cjval.json || true
+            jq -c '[.checks[][] | select(.valid == false)]' smoke/$version.cjval.json
+            jq -e '.valid' smoke/$version.cjval.json
+            jq -c '[.CityObjects[].type] | group_by(.) | map({(.[0]): length}) | add' smoke/$version.city.json
+          done
+
+      - name: Package
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          [ "$GITHUB_REF_TYPE" = tag ] || version=$(git rev-parse --short HEAD)
+          echo "ARCHIVE=IfcEE_for_Linux_$version.tar.gz" >> "$GITHUB_ENV"
+          tar -C dist -czf IfcEE_for_Linux_$version.tar.gz .
+          sha256sum IfcEE_for_Linux_$version.tar.gz | tee IfcEE_for_Linux_$version.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.ARCHIVE }}.sha256
+            smoke/*.city.json
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" "$ARCHIVE.sha256" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "IfcEnvelopeExtractor 0.4.2 with the \"JSON\" \"CityJSON version\" setting (\"1.1\" or \"2.0\"), built for Linux x86-64 on Ubuntu 22.04 against IfcOpenShell 0.7.0 ($IFCOPENSHELL_SHA) and Open CASCADE 7.5. Each schema folder (ifc2x3, ifc4, ifc4x3, ifc4x3add2) has an AppRun entry point."

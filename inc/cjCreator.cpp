@@ -63,6 +63,7 @@
 #include <execution>
 #include <algorithm>
 #include <thread>  
+#include <BRepBuilderAPI_Copy.hxx>
 
 double roundDoubleToPrecision(double value, double precision) {
 	return std::round(value / precision) * precision;
@@ -6012,7 +6013,7 @@ void CJGeoCreator::intersectionSplitting(const std::vector<TopoDS_Face>& inputFa
 		{
 			if (currentTopFace.IsSame(otherFace)) { continue; }
 			if (otherFace.IsNull()) { continue; }
-			trimFaces.Append(otherFace);
+			trimFaces.Append(BRepBuilderAPI_Copy(otherFace).Shape()); // the splitter adds pcurves to its inputs, and other threads split the same faces
 		}
 
 		if (trimFaces.Size() == 0)
@@ -6026,7 +6027,7 @@ void CJGeoCreator::intersectionSplitting(const std::vector<TopoDS_Face>& inputFa
 		BOPAlgo_Splitter divider;
 		divider.SetFuzzyValue(precision);
 		divider.SetRunParallel(Standard_False);
-		divider.AddArgument(currentTopFace);
+		divider.AddArgument(BRepBuilderAPI_Copy(currentTopFace).Shape());
 		divider.SetTools(trimFaces);
 		divider.Perform();
 

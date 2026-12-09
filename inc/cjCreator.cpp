@@ -1983,6 +1983,9 @@ std::vector<TopoDS_Shape> CJGeoCreator::beamProjection(DataManager* h)
 			{
 				for (const Value& currentValue : internalValueList)
 				{
+					// windows and doors fill openings: they hide what is below them, but are not roof structures
+					const IfcSchema::IfcProduct* product = h->getLookup(currentValue.second).getProductPtr();
+					if (product->as<IfcSchema::IfcWindow>() || product->as<IfcSchema::IfcDoor>()) { continue; }
 					topValueIdxset.insert(currentValue.second);
 				}
 				break;

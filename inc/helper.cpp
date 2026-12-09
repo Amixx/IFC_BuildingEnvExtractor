@@ -1445,6 +1445,7 @@ bool helperFunctions::surfaceIsIncapsulated(const TopoDS_Face& innerSurface, con
 bool helperFunctions::triangleIntersecting(const std::array<gp_Pnt, 2>& line, const std::array<gp_Pnt, 3>& triangle)
 {
 	gp_Vec triangleNormal = gp_Vec(triangle[0], triangle[1]).Crossed(gp_Vec(triangle[0], triangle[2]));
+	if (triangleNormal.Magnitude() < SettingsCollection::getInstance().linearTolerance()) { return false; } // degenerate triangle, Normalize() would throw
 	triangleNormal.Normalize();
 	return triangleIntersecting(line, triangle, triangleNormal);
 }

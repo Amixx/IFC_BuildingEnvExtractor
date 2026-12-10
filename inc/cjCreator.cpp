@@ -1173,6 +1173,7 @@ std::vector<TopoDS_Face> CJGeoCreator::getSplitFaces(
 	std::vector<std::thread> threadList;
 	std::mutex processMutex;
 	std::vector<TopoDS_Face> outSplitFaceList;
+	std::vector<std::vector<TopoDS_Face>> threadResultList(coreUse); // joined in input order after the threads
 
 	for (size_t i = 0; i < coreUse; i++)
 	{
@@ -1180,7 +1181,7 @@ std::vector<TopoDS_Face> CJGeoCreator::getSplitFaces(
 		auto endIdx = (i == coreUse - 1) ? inputFaceList.end() : startIdx + splitListSize;
 
 		std::vector<TopoDS_Face> sublist(startIdx, endIdx);
-		threadList.emplace_back([this, &outSplitFaceList, &processMutex, sublist, &cuttingFaceIdx]() { getSplitFaces(outSplitFaceList, processMutex, sublist, cuttingFaceIdx); });
+		threadList.emplace_back([this, &threadResult = threadResultList[i], &processMutex, sublist, &cuttingFaceIdx]() { getSplitFaces(threadResult, processMutex, sublist, cuttingFaceIdx); });
 	}
 
 	for (auto& thread : threadList) {
@@ -1189,6 +1190,10 @@ std::vector<TopoDS_Face> CJGeoCreator::getSplitFaces(
 		}
 	}
 
+	for (const auto& threadResult : threadResultList)
+	{
+		outSplitFaceList.insert(outSplitFaceList.end(), threadResult.begin(), threadResult.end());
+	}
 	double totalAreaOut = 0;
 	for (const TopoDS_Face& currentFace : outSplitFaceList) { totalAreaOut += helperFunctions::computeArea(currentFace); }
 
@@ -2160,12 +2165,13 @@ void CJGeoCreator::reduceSurfaces(const std::vector<TopoDS_Shape>& inputShapes, 
 	std::mutex processMutex;
 	std::mutex listMutex;
 	int counter = 0;
+	std::vector<std::vector<SurfaceGridPair>> threadResultList(sublists.size()); // joined in input order after the threads
 
 	for (size_t i = 0; i < sublists.size(); i++)
 	{
 		std::vector<TopoDS_Shape> sublist = sublists[i];
 
-		threadList.emplace_back([this, sublist, &processMutex, &listMutex, &shapeIdx, &shapeList, &counter]() {reduceSurface(sublist, processMutex, listMutex, shapeIdx, shapeList, counter); });
+		threadList.emplace_back([this, sublist, &processMutex, &listMutex, &threadResult = threadResultList[i], &counter]() {reduceSurface(sublist, processMutex, listMutex, threadResult, counter); });
 	}
 
 	threadList.emplace_back([&] {helperFunctions::updateCounter("Process objects", inputShapes.size(), counter, listMutex); });
@@ -2176,22 +2182,26 @@ void CJGeoCreator::reduceSurfaces(const std::vector<TopoDS_Shape>& inputShapes, 
 		}
 	}
 
+	for (const auto& threadResult : threadResultList)
+	{
+		for (const SurfaceGridPair& surfacePair : threadResult)
+		{
+			shapeIdx->insert(std::make_pair(helperFunctions::createBBox(surfacePair.getFace()), static_cast<int>(shapeList.size())));
+			shapeList.emplace_back(surfacePair);
+		}
+	}
 	helperFunctions::printTime(startTime, std::chrono::steady_clock::now());
 }
 
 
-void CJGeoCreator::reduceSurface(const std::vector<TopoDS_Shape>& inputShapes, std::mutex& processMutex, std::mutex& listMutex, bgi::rtree<Value, bgi::rstar<treeDepth_>>* shapeIdx, std::vector<SurfaceGridPair>& shapeList, int& counter)
+void CJGeoCreator::reduceSurface(const std::vector<TopoDS_Shape>& inputShapes, std::mutex& processMutex, std::mutex& listMutex, std::vector<SurfaceGridPair>& shapeList, int& counter)
 {
 	for (size_t i = 0; i < inputShapes.size(); i++)
 	{
 		std::vector<SurfaceGridPair> coarseFilteredTopSurfacePairList = getObjectTopSurfaces(inputShapes[i]);
 		for (const SurfaceGridPair& coarseFilteredTopSurfacePair : coarseFilteredTopSurfacePairList)
 		{
-			auto rtreePair = std::make_pair(helperFunctions::createBBox(coarseFilteredTopSurfacePair.getFace()), static_cast<int>(shapeList.size()));
-			std::unique_lock<std::mutex> rtreeLock(processMutex);
-			shapeIdx->insert(rtreePair);
 			shapeList.emplace_back(coarseFilteredTopSurfacePair);
-			rtreeLock.unlock();
 		}
 		listMutex.lock();
 		counter++;
@@ -2234,14 +2244,15 @@ std::vector<SurfaceGridPair> CJGeoCreator::FinefilterSurfaces(std::vector<Surfac
 	std::mutex listMutex;
 
 	std::vector<SurfaceGridPair> fineFilteredShapeList;
+	std::vector<std::vector<SurfaceGridPair>> threadResultList(sublists.size()); // joined in input order after the threads
 
 	int counter = 0;
 	int lastIdx = 0;
 	for (size_t i = 0; i < sublists.size(); i++)
 	{
 		std::vector<SurfaceGridPair> sublist = sublists[i];
-		threadList.emplace_back([this, sublist, &triangleIndx, &triangleList, &processMutex, &listMutex, &fineFilteredShapeList, &counter]() {
-			FinefilterSurface(sublist, triangleIndx, triangleList, processMutex, listMutex, fineFilteredShapeList, counter);
+		threadList.emplace_back([this, sublist, &triangleIndx, &triangleList, &processMutex, &listMutex, &threadResult = threadResultList[i], &counter]() {
+			FinefilterSurface(sublist, triangleIndx, triangleList, processMutex, listMutex, threadResult, counter);
 		});
 	}
 
@@ -2255,6 +2266,10 @@ std::vector<SurfaceGridPair> CJGeoCreator::FinefilterSurfaces(std::vector<Surfac
 
 	helperFunctions::printTime(startTime, std::chrono::steady_clock::now());
 
+	for (const auto& threadResult : threadResultList)
+	{
+		fineFilteredShapeList.insert(fineFilteredShapeList.end(), threadResult.begin(), threadResult.end());
+	}
 	return fineFilteredShapeList;
 }
 
@@ -5854,6 +5869,7 @@ std::vector<TopoDS_Face> CJGeoCreator::projectionSplitting(const std::vector<Top
 	std::mutex processMutex;
 
 	std::vector<TopoDS_Face> trimmedFaceList;
+	std::vector<std::vector<TopoDS_Face>> threadResultList(coreUse); // joined in input order after the threads
 	for (size_t i = 0; i < coreUse; i++)
 	{
 		auto startIdx = inputFaceList.begin() + i * splitListSize;
@@ -5861,13 +5877,17 @@ std::vector<TopoDS_Face> CJGeoCreator::projectionSplitting(const std::vector<Top
 
 		std::vector<TopoDS_Face> sublist(startIdx, endIdx);
 
-		threadList.emplace_back([&, sublist]() {projectionSplitting(sublist, faceIdx, processMutex, trimmedFaceList); });
+		threadList.emplace_back([&, sublist, i]() {projectionSplitting(sublist, faceIdx, processMutex, threadResultList[i]); });
 	}
 
 	for (auto& thread : threadList) {
 		if (thread.joinable()) {
 			thread.join();
 		}
+	}
+	for (const auto& threadResult : threadResultList)
+	{
+		trimmedFaceList.insert(trimmedFaceList.end(), threadResult.begin(), threadResult.end());
 	}
 	return trimmedFaceList;
 }
@@ -5976,6 +5996,7 @@ std::vector<TopoDS_Face> CJGeoCreator::intersectionSplitting(const std::vector<T
 	std::mutex processMutex;
 
 	std::vector<TopoDS_Face> trimmedFaceList;
+	std::vector<std::vector<TopoDS_Face>> threadResultList(coreUse); // joined in input order after the threads
 	for (size_t i = 0; i < coreUse; i++)
 	{
 		auto startIdx = inputFaceList.begin() + i * splitListSize;
@@ -5983,7 +6004,7 @@ std::vector<TopoDS_Face> CJGeoCreator::intersectionSplitting(const std::vector<T
 
 		std::vector<TopoDS_Face> sublist(startIdx, endIdx);
 
-		threadList.emplace_back([&, sublist]() {intersectionSplitting(sublist, faceIdx, processMutex, trimmedFaceList); });
+		threadList.emplace_back([&, sublist, i]() {intersectionSplitting(sublist, faceIdx, processMutex, threadResultList[i]); });
 	}
 
 	for (auto& thread : threadList) {
@@ -5992,6 +6013,10 @@ std::vector<TopoDS_Face> CJGeoCreator::intersectionSplitting(const std::vector<T
 		}
 	}
 
+	for (const auto& threadResult : threadResultList)
+	{
+		trimmedFaceList.insert(trimmedFaceList.end(), threadResult.begin(), threadResult.end());
+	}
 	return trimmedFaceList;
 }
 

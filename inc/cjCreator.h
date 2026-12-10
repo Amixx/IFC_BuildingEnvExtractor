@@ -134,7 +134,6 @@ private:
 		const std::vector<TopoDS_Shape>& inputShapes,
 		std::mutex& processMutex,
 		std::mutex& listMutex,
-		bgi::rtree<Value, bgi::rstar<treeDepth_>>* shapeIdx,
 		std::vector<SurfaceGridPair>& shapeList,
 		int& counter
 	);

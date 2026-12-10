@@ -1379,6 +1379,40 @@ std::vector<TopoDS_Face> CJGeoCreator::getVisTopSurfaces(const std::vector<TopoD
 	return outputFaceList;
 }
 
+// sewing returns its faces in an order that depends on memory addresses: give the faces a fixed order based on their vertices
+static std::vector<size_t> faceOrder(const std::vector<TopoDS_Face>& faceList)
+{
+	std::vector<std::vector<std::array<long long, 3>>> keyList;
+	for (const TopoDS_Face& face : faceList)
+	{
+		std::vector<std::array<long long, 3>> key;
+		for (TopExp_Explorer expl(face, TopAbs_VERTEX); expl.More(); expl.Next())
+		{
+			gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(expl.Current()));
+			key.push_back({ llround(p.X() * 1e5), llround(p.Y() * 1e5), llround(p.Z() * 1e5) });
+		}
+		std::sort(key.begin(), key.end());
+		keyList.emplace_back(key);
+	}
+	std::vector<size_t> order(faceList.size());
+	for (size_t i = 0; i < order.size(); i++) { order[i] = i; }
+	std::stable_sort(order.begin(), order.end(), [&keyList](size_t a, size_t b) { return keyList[a] < keyList[b]; });
+	return order;
+}
+
+static TopoDS_Shape orderShellFaces(const TopoDS_Shape& shape)
+{
+	if (shape.IsNull() || shape.ShapeType() != TopAbs_SHELL) { return shape; }
+	std::vector<TopoDS_Face> faceList;
+	for (TopExp_Explorer expl(shape, TopAbs_FACE); expl.More(); expl.Next()) { faceList.emplace_back(TopoDS::Face(expl.Current())); }
+	BRep_Builder builder;
+	TopoDS_Shell shell;
+	builder.MakeShell(shell);
+	for (size_t i : faceOrder(faceList)) { builder.Add(shell, faceList[i]); }
+	shell.Closed(shape.Closed());
+	return shell;
+}
+
 std::vector<TopoDS_Shape> CJGeoCreator::computePrisms(const std::vector<TopoDS_Face>& inputFaceList, double lowestZ, bool preFilter, const std::vector<TopoDS_Face>& bufferSurfaceList)
 {
 	double precision = SettingsCollection::getInstance().linearTolerance();
@@ -1481,7 +1515,7 @@ std::vector<TopoDS_Shape> CJGeoCreator::computePrisms(const std::vector<TopoDS_F
 	}
 
 	brepSewer.Perform();
-	TopoDS_Shape sewedShape = brepSewer.SewedShape();
+	TopoDS_Shape sewedShape = orderShellFaces(brepSewer.SewedShape());
 
 
 	if (sewedShape.IsNull()) { return {}; }
@@ -1635,6 +1669,15 @@ TopoDS_Shape CJGeoCreator::simplefySolid(const TopoDS_Shape& solidShape, bool ev
 
 
 	if (facelist.size() != normalList.size()) { return solidShape; }
+	std::vector<TopoDS_Face> orderedFaceList;
+	std::vector<gp_Dir> orderedNormalList;
+	for (size_t i : faceOrder(facelist))
+	{
+		orderedFaceList.emplace_back(facelist[i]);
+		orderedNormalList.emplace_back(normalList[i]);
+	}
+	facelist = orderedFaceList;
+	normalList = orderedNormalList;
 	BRep_Builder brepBuilder;
 	BRepBuilderAPI_Sewing brepSewer;
 	TopoDS_Shell shell;
@@ -1651,7 +1694,7 @@ TopoDS_Shape CJGeoCreator::simplefySolid(const TopoDS_Shape& solidShape, bool ev
 	}
 
 	brepSewer.Perform();
-	TopoDS_Shape sewedShape = brepSewer.SewedShape();
+	TopoDS_Shape sewedShape = orderShellFaces(brepSewer.SewedShape());
 
 	if (sewedShape.IsNull()) { return{}; }
 	TopAbs_ShapeEnum sewedShapeType = sewedShape.ShapeType();

@@ -461,6 +461,8 @@ void DataManager::timedAddObjectListToIndex(const std::string& typeName, std::un
 		while (it.next());
 		std::cout << "\t" << preFixString << "- Parsing file: " << fileNum << "; Object - " << currentItemNum << "\r";
 
+		std::vector<IndexCandidate> candidateList(shapeList.size());
+
 
 		int coreUse = settings.threadcount() - 1;
 		if (shapeList.empty()) { continue; }
@@ -475,8 +477,9 @@ void DataManager::timedAddObjectListToIndex(const std::string& typeName, std::un
 		{
 			auto startIdx = shapeList.begin() + i * splitListSize;
 			auto endIdx = (i == coreUse - 1) ? shapeList.end() : startIdx + splitListSize;
-			std::vector<IfcGeom::BRepElement*> sublist(startIdx, endIdx);
-			threadList.emplace_back([=, &uniqueKeySet, &processedItemCount, &counterMutex]() { AddBRepElementToIndex(sublist, uniqueKeySet, processedItemCount, counterMutex, addToRoomIndx); });
+			int beginIndx = static_cast<int>(startIdx - shapeList.begin());
+			int endIndx = static_cast<int>(endIdx - shapeList.begin());
+			threadList.emplace_back([&, beginIndx, endIndx]() { AddBRepElementToIndex(shapeList, beginIndx, endIndx, candidateList, uniqueKeySet, processedItemCount, counterMutex); });
 		}
 
 		std::cout << "                                                                                          \r";
@@ -489,6 +492,9 @@ void DataManager::timedAddObjectListToIndex(const std::string& typeName, std::un
 				thread.join();
 			}
 		}
+		// the multithreaded iterator returns the elements in the order they finish converting, index them in instance order
+		std::stable_sort(candidateList.begin(), candidateList.end(), [](const IndexCandidate& a, const IndexCandidate& b) { return a.elementId < b.elementId; });
+		AddBRepElementToIndex(candidateList, uniqueKeySet, addToRoomIndx);
 		std::cout << "                                                                                          \r";
 	}
 
@@ -1048,7 +1054,7 @@ void DataManager::populateAttributeLookup()
 	return;
 }
 
-void DataManager::AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>& shapeList, std::unordered_set<std::string>& uniqueKeySet, int& counter, std::mutex& counterMutex, bool isRoom)
+void DataManager::AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>& shapeList, int beginIndx, int endIndx, std::vector<IndexCandidate>& candidateList, const std::unordered_set<std::string>& uniqueKeySet, int& counter, std::mutex& counterMutex)
 {
 	SettingsCollection& settings = SettingsCollection::getInstance();
 	bool ignoreIsExternal = settings.ignoreIsExternal();
@@ -1058,8 +1064,11 @@ void DataManager::AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>
 	bool forceSolid = settings.forceSolid();
 	const std::vector<std::string>& ignoreList = settings.getIgnoreSimplificationList();
 
-	for (IfcGeom::BRepElement* boundaryRepElem : shapeList)
+	for (int i = beginIndx; i < endIndx; i++)
 	{
+		IfcGeom::BRepElement* boundaryRepElem = shapeList[i];
+		IndexCandidate& candidate = candidateList[i];
+
 		counterMutex.lock();
 		counter++;
 		counterMutex.unlock();
@@ -1068,6 +1077,7 @@ void DataManager::AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>
 		{ 
 			continue;
 		}
+		candidate.elementId = boundaryRepElem->id();
 		
 		TopoDS_Shape shape = boundaryRepElem->geometry().as_compound();
 		gp_Trsf ifcPlacement = boundaryRepElem->transformation().data();
@@ -1102,16 +1112,9 @@ void DataManager::AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>
 		}
 
 		std::string productType = product->data().type()->name();
-		std::string productGuid = product->GlobalId();
-
-		uniqueKeyMutex_.lock();
-		if (uniqueKeySet.find(productGuid) != uniqueKeySet.end()) 
-		{ 
-			uniqueKeyMutex_.unlock();
-			continue;
-		}
-		uniqueKeySet.emplace(productGuid);
-		uniqueKeyMutex_.unlock();
+		candidate.guid = product->GlobalId();
+		candidate.storeLookupOnly = storeLookupOnly;
+		if (uniqueKeySet.find(candidate.guid) != uniqueKeySet.end()) { continue; } // indexed by an earlier batch, the set does not change while the threads run
 
 		if (simplefyGeo)
 		{
@@ -1149,32 +1152,47 @@ void DataManager::AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>
 			const TopoDS_Face& currentFace = TopoDS::Face(expl.Current());
 			helperFunctions::triangulateShape(currentFace);
 		}
-		std::unique_ptr<IfcProductSpatialData> lookup = std::make_unique<IfcProductSpatialData>(product, shape);
+		candidate.lookup = std::make_unique<IfcProductSpatialData>(product, shape);
+		candidate.box = box;
+	}
+	return;
+}
+
+void DataManager::AddBRepElementToIndex(std::vector<IndexCandidate>& candidateList, std::unordered_set<std::string>& uniqueKeySet, bool isRoom)
+{
+	for (IndexCandidate& candidate : candidateList)
+	{
+		if (candidate.guid.empty()) { continue; }
+		if (uniqueKeySet.find(candidate.guid) != uniqueKeySet.end()) { continue; }
+		uniqueKeySet.emplace(candidate.guid);
+		if (!candidate.lookup) { continue; }
 
 		if (isRoom)
 		{
 			std::lock_guard<std::mutex> spaceLock(spaceIndexMutex_);
-			spaceIndex_.insert(std::make_pair(box, (int)spaceIndex_.size()));
-			SpaceLookup_.emplace_back(std::move(lookup));
+			spaceIndex_.insert(std::make_pair(candidate.box, (int)spaceIndex_.size()));
+			SpaceLookup_.emplace_back(std::move(candidate.lookup));
 			continue;
 		}
 
+		std::string productType = candidate.lookup->getProductPtr()->data().type()->name();
+
 		indexMutex_.lock();
 		int locationIdx = (int)productLookup_.size();
-		if (!storeLookupOnly)
+		if (!candidate.storeLookupOnly)
 		{
-			index_.insert(std::make_pair(box, locationIdx));
-			updateBoudingData(box);
+			index_.insert(std::make_pair(candidate.box, locationIdx));
+			updateBoudingData(candidate.box);
 		}
 
-		productLookup_.emplace_back(std::move(lookup));
+		productLookup_.emplace_back(std::move(candidate.lookup));
 
 		auto typeSearch = productIndxLookup_.find(productType);
 		if (typeSearch == productIndxLookup_.end())
 		{
 			productIndxLookup_.insert({ productType, std::unordered_map < std::string, int >() });
 		}
-		productIndxLookup_[productType].insert({ product->GlobalId(), locationIdx });
+		productIndxLookup_[productType].insert({ candidate.guid, locationIdx });
 		indexMutex_.unlock();
 	}
 	return;

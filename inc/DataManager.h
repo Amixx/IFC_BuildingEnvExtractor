@@ -203,7 +203,21 @@ private:
 	// populate a map that has all the guid related propertysets 
 	void populateAttributeLookup();
 
-	void AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>& shapeList, std::unordered_set<std::string>& uniqueKeySet, int& counter, std::mutex& counterMutex, bool isRoom = false);
+	/// an element prepared for the index; guid is empty when the element is skipped, lookup is null when its geometry failed
+	struct IndexCandidate
+	{
+		std::string guid;
+		std::unique_ptr<IfcProductSpatialData> lookup;
+		bg::model::box <BoostPoint3D> box;
+		bool storeLookupOnly = false;
+		int elementId = -1;
+	};
+
+	/// prepare shapeList[beginIndx, endIndx) into candidateList (multithreaded)
+	void AddBRepElementToIndex(const std::vector<IfcGeom::BRepElement*>& shapeList, int beginIndx, int endIndx, std::vector<IndexCandidate>& candidateList, const std::unordered_set<std::string>& uniqueKeySet, int& counter, std::mutex& counterMutex);
+
+	/// add the candidates to the lookup and index, in list order
+	void AddBRepElementToIndex(std::vector<IndexCandidate>& candidateList, std::unordered_set<std::string>& uniqueKeySet, bool isRoom = false);
 
 public:
 	/*
